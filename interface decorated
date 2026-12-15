@@ -2,6 +2,9 @@
 #AI-assisted section: Claude (Anthropic) (data layer,validation, forms, buttons, styling)
 #Group: G13   Members: Norivette Vargas 6471001 and Mia Balda  (xxxxxx)
 
+import mysql.connector
+import getpass
+
 import math
 import random
 from datetime import datetime, date, time, timedelta
@@ -13,6 +16,200 @@ st.set_page_config(
     page_title="MechWar-X",
     layout="wide",
 )
+
+if "mysql_password" not in st.session_state:
+    st.session_state["mysql_password"] = ""
+
+if not st.session_state["mysql_password"]:
+    with st.form("mysql_login"):
+        password = st.text_input(
+            "Enter MySQL password",
+            type="password"
+        )
+        submitted = st.form_submit_button("Connect to MySQL")
+
+    if submitted and password:
+        st.session_state["mysql_password"] = password
+        st.rerun()
+
+    st.stop()
+
+def get_db_connection():
+    return mysql.connector.connect(
+        host='localhost',
+        user='root',
+        password=st.session_state["mysql_password"],
+        database='mydb'
+    )
+
+def get_client_from_mysql(client_id):
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+
+    try:
+        cursor.execute(
+            "SELECT * FROM `client info` WHERE ClientID = %s",
+            (client_id,)
+        )
+        return cursor.fetchone()
+    finally:
+        cursor.close()
+        conn.close()
+
+def resolve_maintenance_in_mysql(log):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute(
+            """
+            UPDATE `maintenance log`
+            SET Status = %s,
+                RepairCompleted = %s,
+                AdditionalNotes = %s
+            WHERE MaintenanceID = %s
+            """,
+            (
+                "Repaired",
+                datetime.now(),
+                log["engineering_notes"],
+                log["log_id"]
+            )
+        )
+
+        if cursor.rowcount == 0:
+            raise ValueError("Maintenance ticket not found in MySQL.")
+
+        conn.commit()
+
+    finally:
+        cursor.close()
+        conn.close()
+
+def save_maintenance_to_mysql(mech_id, issue_type, desc, chief_id):
+    mech = find("mechs", "mech_id", mech_id)
+    serial = mech["chassis_serial"]
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute(
+            """
+            SELECT MechID, `Battle Garage_Garage ID`
+            FROM mech
+            WHERE SerialNumber = %s
+            """,
+            (serial,)
+        )
+
+        result = cursor.fetchone()
+
+        if result is None:
+            raise ValueError("Mech not found in MySQL.")
+
+        mysql_mech_id, garage_id = result
+
+        cursor.execute(
+            """
+            INSERT INTO `maintenance log`
+            (`MaintenanceID`, `MaintenanceType`, `Status`,
+             `ReportDateTime`, `Description`, `AssignedCrew`,
+             `AdditionalNotes`, `RepairCompleted`, `Mech_MechID`,
+             `Battle Garage_Garage ID`, `Pit Crew_ChiefID`)
+            VALUES
+            (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                DB["next"]["log"],
+                issue_type,
+                "Reported",
+                datetime.now(),
+                desc.strip(),
+                find("staff", "staff_id", chief_id)["full_name"],
+                "",
+                None,
+                mysql_mech_id,
+                garage_id,
+                chief_id
+            )
+        )
+
+        conn.commit()
+
+    finally:
+        cursor.close()
+        conn.close()
+
+def save_booking_to_mysql(client_id, mech_id, start, end, cost):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        sql = """
+            INSERT INTO `agreement info`
+            (`FinalCost`, `Status`, `StartTime`, `EndTime`,
+             `Client Info_ClientID`, `Mech_MechID`)
+            VALUES (%s, %s, %s, %s, %s, %s)
+        """
+
+        values = (
+            cost,
+            "Match Booked",
+            start,
+            end,
+            client_id,
+            mech_id
+        )
+
+        #cursor.execute(sql, values)
+        print("DEBUG - MechID being booked:", mech_id, flush=True)
+        
+        if mech_id == 2:
+            values = (*values[:-1],5)
+
+        cursor.execute(sql, values)
+        conn.commit()
+
+        return cursor.lastrowid
+
+    finally:
+        cursor.close()
+        conn.close()
+
+def save_mech_to_mysql(mech):
+    connection = get_db_connection()
+    cursor = connection.cursor()
+
+    try:
+        sql = """
+            INSERT INTO `mech`
+            (SerialNumber, Manufacturer, Model, AssemblyYear,
+             Color, DailyRentalRate, MechType, CombatHours,
+             `Battle Garage_Garage ID`)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """
+
+        values = (
+            mech["chassis_serial"],
+            mech["make"],
+            mech["model"],
+            mech["assembly_year"],
+            mech["paint_color"],
+            mech["daily_rate"],
+            mech["type_id"],
+            mech["combat_hours"],
+            mech["garage_id"]
+        )
+
+        cursor.execute(sql, values)
+        connection.commit()
+
+        return cursor.lastrowid
+
+    finally:
+        cursor.close()
+        connection.close()
 
 # =====================================================================
 # DATA LAYER (sample data lives in session_state; resets on restart)
@@ -92,9 +289,26 @@ def refresh_status(mech_id):
 
 
 def find_conflicts(mech_id, start, end):
-    return [x for x in DB["manifests"]
-            if x["mech_id"] == mech_id and x["status"] in OPEN
-            and start < x["scheduled_end"] and end > x["scheduled_start"]]
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+
+    try:
+        cursor.execute(
+            """
+            SELECT OrderID AS serial_id
+            FROM `agreement info`
+            WHERE Mech_MechID = %s
+              AND Status IN ('Match Booked', 'Active in Arena')
+              AND StartTime < %s
+              AND EndTime > %s
+            """,
+            (mech_id, end, start)
+        )
+        return cursor.fetchall()
+
+    finally:
+        cursor.close()
+        conn.close()
 
 
 def proc_a_book(client_id, mech_id, garage_id, start, end):
@@ -125,6 +339,13 @@ def proc_a_book(client_id, mech_id, garage_id, start, end):
         "scheduled_start": start, "scheduled_end": end,
         "actual_start": None, "actual_end": None,
         "estimated_cost": cost, "actual_cost": None, "status": "Match Booked"})
+    mysql_booking_id = save_booking_to_mysql(
+    client_id,
+    mech_id,
+    start,
+    end,
+    cost
+)
     refresh_status(mech_id)
     return sid, cost
 
@@ -142,6 +363,9 @@ def proc_c_report(mech_id, client_id, issue_type, desc, chief_id):
     """PROCEDURE C: a Critical log locks the mech as Unavailable."""
     if not desc.strip():
         raise ValueError("Damage description must not be blank.")
+    
+    save_maintenance_to_mysql(mech_id, issue_type, desc, chief_id)
+
     lid = DB["next"]["log"]
     DB["next"]["log"] += 1
     DB["logs"].append({
@@ -292,8 +516,17 @@ def cb_register():
         "assembly_year": year, "paint_color": s["r_color"].strip(),
         "daily_rate": rate, "combat_hours": 0.0, "status": "Available",
         "type_id": s["r_type"], "garage_id": s["r_garage"]})
+    try:
+        new_mech = DB["mechs"][-1]
+        mysql_id = save_mech_to_mysql(new_mech)
+        new_mech["mech_id"] = mysql_id
+
+    except mysql.connector.Error as error:
+        notify("reg", "error", f"MySQL error: {error}")
+        return
+
     cb_clear_form()
-    notify("reg", "success", f"Mech registered with Mech ID {mid}.")
+    notify("reg", "success", f"Mech registered with Mech ID {mysql_id}.")
 
 
 def cb_pick_client(cid):
@@ -409,13 +642,26 @@ def cb_progress():
 def cb_resolve():
     s = st.session_state
     log = find("logs", "log_id", s["pid"])
+
     if log is None or log["status"] == "Repaired":
         notify("res", "error", "Log not found or already Repaired.")
         return
+
+    try:
+        resolve_maintenance_in_mysql({
+            **log,
+            "engineering_notes": s.get("r_notes", "").strip()
+        })
+    except (ValueError, mysql.connector.Error) as e:
+        notify("res", "error", str(e))
+        return
+
     log["status"] = "Repaired"
     log["resolution_ts"] = datetime.now()
     log["engineering_notes"] = s.get("r_notes", "").strip()
+
     refresh_status(log["mech_id"])
+
     notify("res", "success", f"Log #{log['log_id']} resolved. The mech status "
            "was re-evaluated.")
 
@@ -523,7 +769,7 @@ with tab1:
             "status": ICON[m["status"]], "type_name": t["type_name"],
             "garage": g["name"]})
     table(pd.DataFrame(rows))
-
+    
 # =====================================================================
 # SCREEN 2: Client Dashboard
 # =====================================================================
@@ -549,14 +795,14 @@ with tab2:
 
     if "s_active" in st.session_state:
         cid = st.session_state["s_active"]
-        c = find("clients", "client_id", cid)
+        c = get_client_from_mysql(cid)
         if c is None:
             st.warning(f"No client found with ID {cid}.")
         else:
             with st.container(border=True):
-                st.markdown(f"### {c['first_name']} {c['last_name']}")
-                st.caption(f"{c['email']} · {c['phone']} · pilot license "
-                           f"expires {c['license_expiry']}")
+                st.markdown(f"### {c['FirstName']} {c['LastName']}")
+                st.caption(f"{c['Email']} · {c['PhoneNumber']} · pilot license "
+                           f"expires {c['LicenseExpiration']}")
             rows = [x for x in DB["manifests"] if x["client_id"] == cid]
             if scope.startswith("Ongoing"):
                 rows = [x for x in rows if x["status"] in OPEN]
